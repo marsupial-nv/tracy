@@ -5,19 +5,29 @@
 #include <string>
 #include <vector>
 
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
+
+// Sessions ("server unix", "query --remote") use fork and a Unix socket. On Windows only the one-shot
+// "query TRACE.tracy" exists.
+#ifdef _WIN32
+#  include <fcntl.h>
+#  include <io.h>
+#  define isatty _isatty
+#else
+#  define TRACY_SQL_SESSIONS
+#  include <dirent.h>
+#  include <fcntl.h>
+#  include <poll.h>
+#  include <signal.h>
+#  include <sys/socket.h>
+#  include <sys/un.h>
+#  include <unistd.h>
+#endif
 
 #include "../../public/common/TracyVersion.hpp"
 #include "GitRef.hpp"
@@ -156,6 +166,7 @@ struct StdioSink : Sink
     }
 };
 
+#ifdef TRACY_SQL_SESSIONS
 static bool WriteAll( int fd, const char* data, size_t len )
 {
     while( len > 0 )
@@ -298,6 +309,7 @@ static void OnSignal( int )
     if( !g_socketPath.empty() ) unlink( g_socketPath.c_str() );
     _exit( 0 );
 }
+#endif
 
 static int64_t ParseDuration( const std::string& s )
 {
@@ -331,6 +343,7 @@ static TraceDb* Load( const std::string& trace, bool quiet, std::string& err )
     return db;
 }
 
+#ifdef TRACY_SQL_SESSIONS
 static void HandleClient( TraceDb* db, int fd, bool& quit )
 {
     std::string line;
@@ -519,6 +532,7 @@ static int ServerList()
     if( !found ) fprintf( stderr, "no running sessions\n" );
     return 0;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 
@@ -620,6 +634,9 @@ static int CmdQuery( std::vector<std::string> args )
     o.maxBytes = maxBytes >= 0 ? maxBytes : ( md ? 10000 : 0 );
     o.maxCellWidth = maxCell >= 0 ? maxCell : ( md ? 500 : 0 );
 
+#ifndef TRACY_SQL_SESSIONS
+    if( !remote.empty() ) Die( "--remote is not available on Windows; give the trace file: tracy-sql query TRACE.tracy \"SELECT ...\"" );
+#else
     if( !remote.empty() )
     {
         char head[160];
@@ -635,6 +652,7 @@ static int CmdQuery( std::vector<std::string> args )
         }
         return code;
     }
+#endif
 
     std::string err;
     TraceDb* db = Load( trace, quiet, err );
@@ -694,6 +712,12 @@ static int CmdServer( std::vector<std::string> args )
     if( pos.empty() ) Die( "server needs a mode: unix, kill or list" );
     const std::string mode = pos[0];
     if( !path.empty() ) name = path;
+#ifndef TRACY_SQL_SESSIONS
+    (void)daemonize;
+    (void)ParseDuration;
+    Die( "'server " + mode + "' is not available on Windows; use the one-shot form: tracy-sql query TRACE.tracy \"SELECT ...\"" );
+    return 2;
+#else
     if( mode == "unix" )
     {
         if( pos.size() != 2 ) Die( "usage: tracy-sql server unix [--name NAME] [--daemonize] TRACE.tracy" );
@@ -708,10 +732,16 @@ static int CmdServer( std::vector<std::string> args )
     if( mode == "list" ) return ServerList();
     Die( "unknown server mode '" + mode + "' (unix, kill or list; http and stdio are not implemented)" );
     return 2;
+#endif
 }
 
 int main( int argc, char** argv )
 {
+#ifdef _WIN32
+    // The same bytes as on other systems: no "\r\n" in results.
+    _setmode( _fileno( stdout ), _O_BINARY );
+    _setmode( _fileno( stderr ), _O_BINARY );
+#endif
     std::vector<std::string> args( argv + 1, argv + argc );
     if( args.empty() || args[0] == "-h" || args[0] == "--help" )
     {
