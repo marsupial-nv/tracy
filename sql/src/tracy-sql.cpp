@@ -1,7 +1,9 @@
 // tracy-sql: run SQL against a Tracy capture. The command line follows
 // Perfetto's trace_processor (query / server unix / query --remote / server kill).
 
+#include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -12,14 +14,28 @@
 #include <string.h>
 #include <sys/stat.h>
 
-// Sessions ("server unix", "query --remote") use fork and a Unix socket. On Windows only the one-shot
-// "query TRACE.tracy" exists.
+#define TRACY_SQL_SESSIONS
 #ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <winsock2.h>
+#  include <afunix.h>
+#  include <windows.h>
+#  include <direct.h>
 #  include <fcntl.h>
 #  include <io.h>
+#  include <process.h>
+#  include <signal.h>
 #  define isatty _isatty
+#  define unlink _unlink
+#  define access _access
+#  define F_OK 0
+#  define R_OK 4
+using SocketHandle = SOCKET;
+static constexpr SocketHandle InvalidSocket = INVALID_SOCKET;
+static void CloseSocket( SocketHandle fd ) { closesocket( fd ); }
 #else
-#  define TRACY_SQL_SESSIONS
 #  include <dirent.h>
 #  include <fcntl.h>
 #  include <poll.h>
@@ -27,6 +43,9 @@
 #  include <sys/socket.h>
 #  include <sys/un.h>
 #  include <unistd.h>
+using SocketHandle = int;
+static constexpr SocketHandle InvalidSocket = -1;
+static void CloseSocket( SocketHandle fd ) { close( fd ); }
 #endif
 
 #include "../../public/common/TracyVersion.hpp"
@@ -167,28 +186,42 @@ struct StdioSink : Sink
 };
 
 #ifdef TRACY_SQL_SESSIONS
-static bool WriteAll( int fd, const char* data, size_t len )
+static bool WriteAll( SocketHandle fd, const char* data, size_t len )
 {
     while( len > 0 )
     {
+#ifdef _WIN32
+        const int n = send( fd, data, int( std::min<size_t>( len, INT32_MAX ) ), 0 );
+#else
         const ssize_t n = write( fd, data, len );
+#endif
         if( n < 0 )
         {
+#ifdef _WIN32
+            if( WSAGetLastError() == WSAEINTR ) continue;
+#else
             if( errno == EINTR ) continue;
+#endif
             return false;
         }
+        if( n == 0 ) return false;
         data += n;
         len -= size_t( n );
     }
     return true;
 }
 
-static bool ReadAll( int fd, char* data, size_t len )
+static bool ReadAll( SocketHandle fd, char* data, size_t len )
 {
     while( len > 0 )
     {
+#ifdef _WIN32
+        const int n = recv( fd, data, int( std::min<size_t>( len, INT32_MAX ) ), 0 );
+        if( n < 0 && WSAGetLastError() == WSAEINTR ) continue;
+#else
         const ssize_t n = read( fd, data, len );
         if( n < 0 && errno == EINTR ) continue;
+#endif
         if( n <= 0 ) return false;
         data += n;
         len -= size_t( n );
@@ -196,15 +229,13 @@ static bool ReadAll( int fd, char* data, size_t len )
     return true;
 }
 
-static bool ReadLine( int fd, std::string& line )
+static bool ReadLine( SocketHandle fd, std::string& line )
 {
     line.clear();
     char c;
     for(;;)
     {
-        const ssize_t n = read( fd, &c, 1 );
-        if( n < 0 && errno == EINTR ) continue;
-        if( n <= 0 ) return false;
+        if( !ReadAll( fd, &c, 1 ) ) return false;
         if( c == '\n' ) return true;
         line.push_back( c );
         if( line.size() > 4096 ) return false;
@@ -214,7 +245,7 @@ static bool ReadLine( int fd, std::string& line )
 // Wire format, server to client: frames "O <len>\n<bytes>" (stdout), "E <len>\n<bytes>" (stderr), then "X <exit code>\n".
 struct SocketSink : Sink
 {
-    int fd;
+    SocketHandle fd;
     bool ok = true;
     void Frame( char type, const char* data, size_t len )
     {
@@ -233,6 +264,12 @@ struct SocketSink : Sink
 
 static std::string SessionDir()
 {
+#ifdef _WIN32
+    char temp[MAX_PATH + 1];
+    const DWORD size = GetTempPathA( sizeof( temp ), temp );
+    if( size == 0 || size >= sizeof( temp ) ) Die( "cannot find the temporary directory" );
+    return std::string( temp ) + "tracy-sql";
+#else
     const char* tmp = getenv( "TMPDIR" );
     std::string dir = tmp && *tmp ? tmp : "/tmp";
     while( dir.size() > 1 && dir.back() == '/' ) dir.pop_back();
@@ -240,26 +277,27 @@ static std::string SessionDir()
     // sun_path is short (104 bytes on macOS); fall back to /tmp for deep TMPDIRs.
     if( dir.size() + 40 > sizeof( sockaddr_un::sun_path ) ) dir = "/tmp/tracy-sql-" + std::to_string( getuid() );
     return dir;
+#endif
 }
 
 static std::string SocketPath( const std::string& name )
 {
-    if( name.find( '/' ) != std::string::npos ) return name;
+    if( name.find_first_of( "/\\:" ) != std::string::npos ) return name;
     return SessionDir() + "/" + name + ".sock";
 }
 
-static int Connect( const std::string& path )
+static SocketHandle Connect( const std::string& path )
 {
     sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
-    if( path.size() >= sizeof( addr.sun_path ) ) return -1;
+    if( path.size() >= sizeof( addr.sun_path ) ) return InvalidSocket;
     strcpy( addr.sun_path, path.c_str() );
-    const int fd = socket( AF_UNIX, SOCK_STREAM, 0 );
-    if( fd < 0 ) return -1;
+    const SocketHandle fd = socket( AF_UNIX, SOCK_STREAM, 0 );
+    if( fd == InvalidSocket ) return InvalidSocket;
     if( connect( fd, (sockaddr*)&addr, sizeof( addr ) ) != 0 )
     {
-        close( fd );
-        return -1;
+        CloseSocket( fd );
+        return InvalidSocket;
     }
     return fd;
 }
@@ -267,11 +305,11 @@ static int Connect( const std::string& path )
 // Sends a request and relays the reply. Returns the remote exit code, or -1 if the session cannot be reached.
 static int Request( const std::string& path, const std::string& request, bool relay )
 {
-    const int fd = Connect( path );
-    if( fd < 0 ) return -1;
+    const SocketHandle fd = Connect( path );
+    if( fd == InvalidSocket ) return -1;
     if( !WriteAll( fd, request.data(), request.size() ) )
     {
-        close( fd );
+        CloseSocket( fd );
         return -1;
     }
     std::string line, payload;
@@ -298,7 +336,7 @@ static int Request( const std::string& path, const std::string& request, bool re
             fwrite( payload.data(), 1, len, stderr );
         }
     }
-    close( fd );
+    CloseSocket( fd );
     return code;
 }
 
@@ -344,7 +382,7 @@ static TraceDb* Load( const std::string& trace, bool quiet, std::string& err )
 }
 
 #ifdef TRACY_SQL_SESSIONS
-static void HandleClient( TraceDb* db, int fd, bool& quit )
+static void HandleClient( TraceDb* db, SocketHandle fd, bool& quit )
 {
     std::string line;
     if( !ReadLine( fd, line ) ) return;
@@ -387,14 +425,77 @@ static void HandleClient( TraceDb* db, int fd, bool& quit )
     WriteAll( fd, tail, size_t( tn ) );
 }
 
+#ifdef _WIN32
+// CreateProcess parses one command line, so every argument must preserve spaces,
+// embedded quotes and trailing backslashes independently of a shell.
+static std::string WindowsArgument( const std::string& value )
+{
+    std::string result = "\"";
+    size_t slashes = 0;
+    for( char c : value )
+    {
+        if( c == '\\' ) { slashes++; continue; }
+        result.append( c == '"' ? slashes * 2 + 1 : slashes, '\\' );
+        result += c;
+        slashes = 0;
+    }
+    result.append( slashes * 2, '\\' );
+    return result + '"';
+}
+
+static int WindowsDaemon( const std::string& path, const std::string& trace, int64_t idleSec )
+{
+    char executable[32768];
+    const DWORD count = GetModuleFileNameA( nullptr, executable, sizeof( executable ) );
+    if( count == 0 || count >= sizeof( executable ) ) Die( "cannot find this executable" );
+    const std::string absolutePath = std::filesystem::absolute( path ).string();
+    const std::string absoluteTrace = std::filesystem::absolute( trace ).string();
+    const std::vector<std::string> args = { executable, "server", "unix", "--path", absolutePath,
+        "--idle-timeout", std::to_string( idleSec ) + "s", "--log-file", absolutePath + ".log", absoluteTrace };
+    std::string command;
+    for( const auto& arg : args ) command += ( command.empty() ? "" : " " ) + WindowsArgument( arg );
+    STARTUPINFOA startup {};
+    startup.cb = sizeof( startup );
+    PROCESS_INFORMATION process {};
+    // No inherited handles: inheriting the caller's output pipes would stop a
+    // query launcher from ever observing EOF after this parent exits.
+    if( !CreateProcessA( executable, command.data(), nullptr, nullptr, FALSE,
+                        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &startup, &process ) )
+        Die( "cannot start session process (Windows error " + std::to_string( GetLastError() ) + ")" );
+    CloseHandle( process.hThread );
+    bool ready = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes( 30 );
+    while( std::chrono::steady_clock::now() < deadline )
+    {
+        DWORD code = 0;
+        if( !GetExitCodeProcess( process.hProcess, &code ) || code != STILL_ACTIVE ) break;
+        if( Request( absolutePath, "TSQL1 P\n", false ) == 0 ) { ready = true; break; }
+        Sleep( 50 );
+    }
+    if( !ready )
+    {
+        TerminateProcess( process.hProcess, 1 );
+        WaitForSingleObject( process.hProcess, 5000 );
+        fprintf( stderr, "tracy-sql: session did not start; see %s.log\n", absolutePath.c_str() );
+    }
+    else printf( "Session ready (pid %lu, socket %s)\n", static_cast<unsigned long>( process.dwProcessId ), absolutePath.c_str() );
+    CloseHandle( process.hProcess );
+    return ready ? 0 : 1;
+}
+#endif
+
 static int ServerUnix( const std::string& name, const std::string& trace, bool daemonize, int64_t idleSec )
 {
     const std::string path = SocketPath( name );
     if( path.size() >= sizeof( sockaddr_un::sun_path ) ) Die( "socket path too long: " + path );
-    if( name.find( '/' ) == std::string::npos )
+    if( name.find_first_of( "/\\:" ) == std::string::npos )
     {
         const std::string dir = SessionDir();
+#ifdef _WIN32
+        _mkdir( dir.c_str() );
+#else
         mkdir( dir.c_str(), 0700 );
+#endif
     }
     if( access( path.c_str(), F_OK ) == 0 )
     {
@@ -403,6 +504,9 @@ static int ServerUnix( const std::string& name, const std::string& trace, bool d
     }
     if( access( trace.c_str(), R_OK ) != 0 ) Die( "cannot read " + trace );
 
+#ifdef _WIN32
+    if( daemonize ) return WindowsDaemon( path, trace, idleSec );
+#else
     // Fork before loading: the loader starts threads.
     int ready[2] = { -1, -1 };
     if( daemonize )
@@ -435,13 +539,17 @@ static int ServerUnix( const std::string& name, const std::string& trace, bool d
         if( lfd >= 0 ) { dup2( lfd, 1 ); dup2( lfd, 2 ); }
     }
 
+#endif
+
     const auto Fail = [&]( const std::string& msg ) {
+#ifndef _WIN32
         if( daemonize )
         {
             WriteAll( ready[1], msg.data(), msg.size() );
             unlink( ( path + ".log" ).c_str() );
         }
         else
+#endif
         {
             fprintf( stderr, "tracy-sql: %s\n", msg.c_str() );
         }
@@ -457,12 +565,15 @@ static int ServerUnix( const std::string& name, const std::string& trace, bool d
     sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
     strcpy( addr.sun_path, path.c_str() );
-    const int lfd = socket( AF_UNIX, SOCK_STREAM, 0 );
-    if( lfd < 0 || bind( lfd, (sockaddr*)&addr, sizeof( addr ) ) != 0 || listen( lfd, 16 ) != 0 ) Fail( "cannot listen on " + path + ": " + strerror( errno ) );
+    const SocketHandle lfd = socket( AF_UNIX, SOCK_STREAM, 0 );
+    if( lfd == InvalidSocket || bind( lfd, (sockaddr*)&addr, sizeof( addr ) ) != 0 || listen( lfd, 16 ) != 0 ) Fail( "cannot listen on " + path );
+#ifndef _WIN32
     chmod( path.c_str(), 0600 );
+#endif
     g_socketPath = path;
     signal( SIGINT, OnSignal );
     signal( SIGTERM, OnSignal );
+#ifndef _WIN32
     signal( SIGPIPE, SIG_IGN );
 
     if( daemonize )
@@ -473,6 +584,7 @@ static int ServerUnix( const std::string& name, const std::string& trace, bool d
         close( ready[1] );
     }
     else
+#endif
     {
         fprintf( stderr, "Session '%s' serving on %s. Ctrl-C to stop.\n", name.c_str(), path.c_str() );
     }
@@ -480,19 +592,27 @@ static int ServerUnix( const std::string& name, const std::string& trace, bool d
     bool quit = false;
     while( !quit )
     {
+#ifdef _WIN32
+        WSAPOLLFD pfd { lfd, POLLIN, 0 };
+        const int pr = WSAPoll( &pfd, 1, idleSec > 0 ? int( std::min<int64_t>( idleSec * 1000, INT32_MAX ) ) : -1 );
+        if( pr < 0 && WSAGetLastError() == WSAEINTR ) continue;
+#else
         pollfd pfd { lfd, POLLIN, 0 };
         const int pr = poll( &pfd, 1, idleSec > 0 ? int( std::min<int64_t>( idleSec * 1000, INT32_MAX ) ) : -1 );
         if( pr < 0 && errno == EINTR ) continue;
+#endif
+        if( pr < 0 ) break;
         if( pr == 0 )
         {
             fprintf( stderr, "idle timeout, exiting\n" );
             break;
         }
-        const int fd = accept( lfd, nullptr, nullptr );
-        if( fd < 0 ) continue;
+        const SocketHandle fd = accept( lfd, nullptr, nullptr );
+        if( fd == InvalidSocket ) continue;
         HandleClient( db, fd, quit );
-        close( fd );
+        CloseSocket( fd );
     }
+    CloseSocket( lfd );
     unlink( path.c_str() );
     if( daemonize ) unlink( ( path + ".log" ).c_str() );
     fflush( nullptr );
@@ -515,8 +635,18 @@ static int ServerKill( const std::string& name )
 static int ServerList()
 {
     const std::string dir = SessionDir();
-    DIR* d = opendir( dir.c_str() );
     int found = 0;
+#ifdef _WIN32
+    std::error_code error;
+    for( const auto& entry : std::filesystem::directory_iterator( dir, error ) )
+    {
+        if( entry.path().extension() != ".sock" ) continue;
+        if( Request( entry.path().string(), "TSQL1 P\n", false ) != 0 ) continue;
+        printf( "%s\n", entry.path().stem().string().c_str() );
+        found++;
+    }
+#else
+    DIR* d = opendir( dir.c_str() );
     if( d )
     {
         while( auto e = readdir( d ) )
@@ -529,6 +659,7 @@ static int ServerList()
         }
         closedir( d );
     }
+#endif
     if( !found ) fprintf( stderr, "no running sessions\n" );
     return 0;
 }
@@ -680,7 +811,7 @@ static int CmdQuery( std::vector<std::string> args )
 
 static int CmdServer( std::vector<std::string> args )
 {
-    std::string name = "tracy", path, idle = "auto";
+    std::string name = "tracy", path, idle = "auto", logFile;
     bool daemonize = false;
     std::vector<std::string> pos;
     for( size_t i = 0; i < args.size(); i++ )
@@ -704,6 +835,9 @@ static int CmdServer( std::vector<std::string> args )
         else if( a == "--path" ) path = Val();
         else if( a == "--idle-timeout" ) idle = Val();
         else if( a == "--daemonize" ) daemonize = true;
+#ifdef _WIN32
+        else if( a == "--log-file" ) logFile = Val();
+#endif
         else if( a == "--quiet" || a == "--no-progress" ) {}
         else if( a == "-h" || a == "--help" ) { fputs( Usage, stdout ); return 0; }
         else if( a.size() > 1 && a[0] == '-' ) Die( "unknown flag " + a + " (see tracy-sql help)" );
@@ -712,6 +846,13 @@ static int CmdServer( std::vector<std::string> args )
     if( pos.empty() ) Die( "server needs a mode: unix, kill or list" );
     const std::string mode = pos[0];
     if( !path.empty() ) name = path;
+#ifdef _WIN32
+    if( !logFile.empty() )
+    {
+        freopen( logFile.c_str(), "wb", stdout );
+        freopen( logFile.c_str(), "ab", stderr );
+    }
+#endif
 #ifndef TRACY_SQL_SESSIONS
     (void)daemonize;
     (void)ParseDuration;
@@ -721,7 +862,7 @@ static int CmdServer( std::vector<std::string> args )
     if( mode == "unix" )
     {
         if( pos.size() != 2 ) Die( "usage: tracy-sql server unix [--name NAME] [--daemonize] TRACE.tracy" );
-        if( name.find( '/' ) == std::string::npos && name.find_first_not_of( "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" ) != std::string::npos ) Die( "bad session name '" + name + "'" );
+        if( name.find_first_of( "/\\:" ) == std::string::npos && name.find_first_not_of( "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" ) != std::string::npos ) Die( "bad session name '" + name + "'" );
         return ServerUnix( name, pos[1], daemonize, ParseDuration( idle ) );
     }
     if( mode == "kill" )
@@ -738,9 +879,12 @@ static int CmdServer( std::vector<std::string> args )
 int main( int argc, char** argv )
 {
 #ifdef _WIN32
+    WSADATA sockets;
+    if( WSAStartup( MAKEWORD( 2, 2 ), &sockets ) != 0 ) Die( "cannot initialize Windows sockets" );
     // The same bytes as on other systems: no "\r\n" in results.
     _setmode( _fileno( stdout ), _O_BINARY );
     _setmode( _fileno( stderr ), _O_BINARY );
+    _setmode( _fileno( stdin ), _O_BINARY );
 #endif
     std::vector<std::string> args( argv + 1, argv + argc );
     if( args.empty() || args[0] == "-h" || args[0] == "--help" )
